@@ -177,8 +177,12 @@ function authInfoFromAuth(auth) {
 
 const AUTH_ERRNOS = new Set([-6, -7, -8, 1000004, 200001]);
 const authError = (msg, code) => Object.assign(new Error(msg), { status: 401, code: code ?? 401, authInvalid: true });
-const isAuthFailure = (status, code, msg) =>
-  status === 401 || AUTH_ERRNOS.has(Number(code)) || /not login|user not login|请先登录|未登录/i.test(String(msg || ""));
+const isAuthFailure = (status, code, msg) => {
+  if (Number(status) === 403 || Number(status) === 429 || Number(status) >= 500) return false;
+  if (Number(status) === 401) return true;
+  if (code !== undefined && code !== null && code !== "" && AUTH_ERRNOS.has(Number(code))) return true;
+  return Number(status) === 200 && /not login|user not login|请先登录|未登录/i.test(String(msg || ""));
+};
 
 async function rawRequest(url, { method = "GET", headers = {}, body, signal, timeoutMs = 30_000 } = {}) {
   const ctrl = new AbortController();
@@ -876,7 +880,8 @@ async function readLocalBaiduCookies(browser = "edge") {
 
 // ────────────────────────── 签到（kukuai30） ──────────────────────────
 
-async function postActJson(info, stoken, pathWithQuery, signal) {
+const UA_WEB_ACT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+async function postActJson(info, stoken, pathWithQuery, signal, bdstoken = "") {
   const cookie = `BDUSS=${info.bduss}; STOKEN=${stoken}${info.ptoken ? `; PTOKEN=${info.ptoken}` : ""}; gfprotpl=genflowpro`;
   const res = await rawRequest(`${BASE_URL}${pathWithQuery}`, {
     method: "POST",
@@ -884,37 +889,40 @@ async function postActJson(info, stoken, pathWithQuery, signal) {
     timeoutMs: 20_000,
     headers: {
       Cookie: cookie,
-      "User-Agent": UA_ACT,
-      Accept: "application/json",
-      "Content-Type": "application/json",
-      Referer: `${BASE_URL}/genflowpro`,
+      "User-Agent": UA_WEB_ACT,
+      Accept: "application/json, text/plain, */*",
+      "Content-Type": "application/x-www-form-urlencoded",
+      Referer: `${BASE_URL}/operation/activitys/kukuPcSignAct/main`,
       Origin: BASE_URL,
       "Accept-Language": "zh-CN,zh;q=0.9",
     },
-    body: "{}",
+    body: `tid=${encodeURIComponent(SIGNIN_TID)}`,
   });
   const { text, json } = await readBodyJson(res);
   return { status: res.status, text, json };
 }
 
 function panelSummary(data) {
-  const days = Math.max(0, Number(data?.continuous_days) || 0);
+  const days = Math.max(0, Number(data?.continuous_days ?? data?.continuous) || 0);
   return `连续 ${days} 天`;
 }
 
 function panelStreak(data) {
-  const d = Math.max(0, Number(data?.continuous_days) || 0);
+  const d = Math.max(0, Number(data?.continuous_days ?? data?.continuous) || 0);
   return d > 0 ? { streak: d } : {};
 }
 
 function actFailureResult({ status, json, message }, now, isAction = false) {
   const errno = Number(json?.errno ?? 0);
   const msg = json?.show_msg || json?.errmsg || json?.message || message || `HTTP ${status}`;
-  if (status === 401 || isAuthFailure(0, errno, msg)) {
+  if (status === 429) {
+    return { outcome: "failed", signIn: "kept", until: new Date(now + 3600_000).toISOString(), message: `签到接口触发限流（HTTP 429），已退避 1 小时，登录态保留` };
+  }
+  if (status === 401 || isAuthFailure(status, errno, msg)) {
     return { outcome: "failed", signIn: "expired", until: nextBjCheckinIso(now), message: `登录态已失效：${msg}` };
   }
   if (errno === 8001 || errno === 8002) {
-    return { outcome: "failed", signIn: "kept", until: nextBjCheckinIso(now), message: `活动侧风控拒绝（errno=${errno}：${msg}），请在库库AI官方客户端完成当天签到，登录态保留` };
+    return { outcome: "action_required", signIn: "kept", until: nextBjCheckinIso(now), message: `活动侧要求人工确认（errno=${errno}）：${String(msg).slice(0, 80)}，可点击「立即签到」按钮或前往库库AI网页完成；登录态保留` };
   }
   if (/滑块|人机|验证|captcha/i.test(String(msg))) {
     return { outcome: "captcha", until: nextBjCheckinIso(now), message: `签到遇到人机验证：${msg}，请到库库AI网页或客户端完成` };
@@ -928,6 +936,13 @@ function actFailureResult({ status, json, message }, now, isAction = false) {
 }
 
 async function runKukuCheckin(getAuth) {
+  const out = await runKukuCheckinInner(getAuth);
+  const norm = { ...(out || {}), signIn: out?.signIn === "expired" ? "expired" : "kept" };
+  if (!norm.until) norm.until = nextBjCheckinIso(Date.now());
+  return norm;
+}
+
+async function runKukuCheckinInner(getAuth) {
   const now = Date.now();
   const until = nextBjCheckinIso(now);
   let auth = null;
@@ -941,29 +956,55 @@ async function runKukuCheckin(getAuth) {
   try {
     stoken = (await resolveSessionStoken(info, {})).stoken;
   } catch (e) {
-    if (e?.authInvalid || e?.status === 401) return { outcome: "failed", signIn: "expired", until, message: `签到令牌准备失败：${e.message}` };
+    // STOKEN 换发遇 403/429 限流风控时不应标 expired；仅 PTOKEN/BDUSS 明确失效（authInvalid）才 expired
+    if (e?.authInvalid && e?.status === 401) return { outcome: "failed", signIn: "expired", until, message: `签到令牌准备失败（登录凭证被拒）：${e.message}` };
     return { outcome: "failed", signIn: "kept", until, message: `签到令牌换发暂时失败：${e?.message || e}（登录态保留）` };
   }
 
   // 0. 读取 uk（kukuai30 要求 userreport.data.uk）
   let uk = "";
+  let bdstoken = "";
   try {
-    const ur = await fetchAccountUk(info, stoken, undefined);
+    let ur = await fetchAccountUk(info, stoken, undefined);
+    // 若当前 STOKEN 已过期（errno=-6 等登录错误），用 PTOKEN 强制重换 genflowpro STOKEN 并重试一次
+    if ((ur.status === 401 || isAuthFailure(ur.status, ur.json?.errno, ur.json?.show_msg)) && info.ptoken) {
+      try {
+        stoken = (await resolveSessionStoken(info, { force: true })).stoken;
+        ur = await fetchAccountUk(info, stoken, undefined);
+      } catch {}
+    }
     if (ur.status === 401 || isAuthFailure(ur.status, ur.json?.errno, ur.json?.show_msg)) {
-      return { outcome: "failed", signIn: "expired", until, message: "签到读取用户身份时登录态失效（未登录），请重新登录" };
+      return { outcome: "failed", signIn: "expired", until, message: "签到读取用户身份时登录态失效（PTOKEN 重换后仍被拒），请重新登录" };
+    }
+    if (ur.status === 200 && Number(ur.json?.errno) !== 0 && /stoken|登录态|token.*expired/i.test(String(ur.json?.show_msg || "")) && info.ptoken) {
+      try {
+        stoken = (await resolveSessionStoken(info, { force: true })).stoken;
+        const retryUr = await fetchAccountUk(info, stoken, undefined);
+        if (retryUr.status === 200 && Number(retryUr.json?.errno) === 0) ur = retryUr;
+      } catch {}
     }
     const d = ur.json?.data;
     if (ur.status !== 200 || Number(ur.json?.errno) !== 0 || !d || !String(d.uk || "").trim() || !String(d.bdstoken || "").trim()) {
       return { outcome: "failed", signIn: "kept", until, message: `签到读取用户身份失败（errno=${ur.json?.errno ?? "?"}：${ur.json?.show_msg || ur.text.slice(0, 80)}）` };
     }
     uk = String(d.uk).trim();
+    bdstoken = String(d.bdstoken || "").trim();
   } catch (e) {
     return { outcome: "failed", signIn: "kept", until, message: `签到读取用户身份网络异常：${String(e?.message || e).slice(0, 120)}` };
   }
 
-  const actUrl = (action) => `/act/v2/kukuai30/${action}?uid=${encodeURIComponent(uk)}&tid=${SIGNIN_TID}&${ACT_QUERY}`;
+  // 真机验证（2026-12-31）：官方网页签到口径不带 uid，clienttype=400 + web=1 + version=1.25.0 + bdstoken
+  const actUrl = (action) => `/act/v2/kukuai30/${action}?clienttype=400&app_id=${APP_ID}&web=1&channel=chunlei&version=1.25.0&bdstoken=${encodeURIComponent(bdstoken)}`;
   const readPanel = async () => {
-    const r = await postActJson(info, stoken, actUrl("homepage"), undefined);
+    let r = await postActJson(info, stoken, actUrl("homepage"), undefined, bdstoken);
+    if (r.status === 401 || isAuthFailure(r.status, r.json?.errno, r.json?.show_msg)) {
+      if (info.ptoken) {
+        try {
+          stoken = (await resolveSessionStoken(info, { force: true })).stoken;
+          r = await postActJson(info, stoken, actUrl("homepage"), undefined, bdstoken);
+        } catch {}
+      }
+    }
     if (r.status === 200 && r.json && Number(r.json.errno) === 0 && r.json.data && typeof r.json.data === "object") {
       return { ok: true, data: r.json.data };
     }
@@ -1000,7 +1041,7 @@ async function runKukuCheckin(getAuth) {
   let actionRes;
   try {
     fs.writeFileSync(recFile, JSON.stringify({ day: bjToday, attempted: true, attemptedAt: now }), { mode: 0o600 });
-    actionRes = await postActJson(info, stoken, actUrl("signin"), undefined);
+    actionRes = await postActJson(info, stoken, actUrl("signin"), undefined, bdstoken);
   } catch (e) {
     return { outcome: "failed", signIn: "kept", until, message: `签到请求网络异常：${String(e?.message || e).slice(0, 120)}` };
   }
@@ -1008,7 +1049,7 @@ async function runKukuCheckin(getAuth) {
   const actionMsg = actionRes.json?.show_msg || actionRes.json?.errmsg || actionRes.json?.message || "";
 
   // 3. 等待后领后回查 homepage，只认 signed_today === true
-  await sleep(900);
+  await sleep(1000);
   const after = await readPanel().catch(() => null);
   if (after?.ok && after.data.signed_today === true) {
     return {
@@ -1018,8 +1059,16 @@ async function runKukuCheckin(getAuth) {
       message: `库库AI 签到成功（${panelSummary(after.data)}）`,
     };
   }
-  if (!after) {
+  // 动作响应直接给出 signed_today:true 也可作为已签凭据（面板回读偶发抖动时不误报失败）
+  const actionData = actionRes.json?.data && typeof actionRes.json.data === "object" ? actionRes.json.data : {};
+  if (!after || !after.ok) {
+    if (actionErrno === 0 && actionData.signed_today === true) {
+      return { outcome: "done", ...panelStreak(actionData), until, message: `库库AI 签到成功（回执确认已签，${panelSummary(actionData)}）` };
+    }
     return { outcome: "failed", signIn: "kept", until, message: `签到后状态回读失败${actionErrno ? `（动作返回 errno=${actionErrno} ${actionMsg}）` : ""}` };
+  }
+  if (actionErrno === 0 && actionData.signed_today === true) {
+    return { outcome: "done", ...panelStreak(actionData), until, message: `库库AI 签到已确认（回执已签）` };
   }
   return actFailureResult(
     actionRes.status !== 200 || (actionErrno !== 0 && actionErrno !== 10152)
@@ -1373,21 +1422,55 @@ export async function KukuAiPlugin(_input, _options) {
         if (!info?.bduss) return { error: "未登录库库AI", signIn: "kept", windows: [] };
         try {
           const data = await kukuJson(info, "/bizapi/gfpro/getgfvipremain", {});
-          const pointFields = ["point", "points", "remain_point", "remain_points", "balance", "free_point", "vip_point", "total_point"];
-          const found = [];
-          for (const k of pointFields) {
-            if (data && data[k] !== undefined && data[k] !== null && Number.isFinite(Number(data[k]))) {
-              found.push(`${k}=${data[k]}`);
-            }
+          const list = Array.isArray(data?.list) ? data.list : [];
+          const creditRow = list.find((x) => Number(x?.assetType) === 1) || null;
+          const durationRow = list.find((x) => Number(x?.assetType) === 2) || null;
+          const creditTotal = creditRow != null ? Number(creditRow.totalPoint) : NaN;
+          const durationTotal = durationRow != null ? Number(durationRow.totalPoint) : NaN;
+          const isVip = data?.isVip === true;
+          const creditText = Number.isFinite(creditTotal) ? `${Math.round(creditTotal)}` : null;
+          // 时长字段（assetType=2，单位分钟，如 1800 对应 30 小时）
+          const durHours = Number.isFinite(durationTotal) ? (Math.round((durationTotal / 60) * 10) / 10) : null;
+          const windows = [];
+          if (creditText !== null) {
+            windows.push({
+              name: "积分余额",
+              balance: Number(creditTotal),
+              unit: "积分",
+              display: `剩余 ${creditText} 积分`,
+            });
           }
+          if (durHours !== null) {
+            windows.push({
+              name: "时长权益",
+              display: `${durHours} 小时`,
+            });
+          }
+          windows.push({
+            name: "会员状态",
+            aside: true,
+            display: isVip ? "VIP 会员" : "免费版（非会员）",
+          });
+          const balanceText = creditText !== null ? `剩余积分 ${creditText}` : (durHours !== null ? `剩余时长 ${durHours} 小时` : (isVip ? "VIP 会员" : "积分查询成功"));
           return {
-            balance: found.length ? found.join(", ") : "积分余额接口已连通",
-            windows: [{ name: "积分账户", used: 0, aside: true, display: found.length ? found.join("，") : JSON.stringify(data).slice(0, 160) }],
+            balance: balanceText,
+            user: (typeof auth?.accountId === "string" && auth.accountId.trim()) ? auth.accountId.replace(/(\d{3})\d{4}(\d{4})/, "$1****$2") : "库库用户",
+            windows,
+            actions: [{ id: "checkin", label: "立即签到" }],
           };
         } catch (e) {
           if (e?.authInvalid || e?.status === 401) return { error: "库库AI 登录态已失效（401），请重新登录", signIn: "expired", windows: [] };
           return { error: `积分查询失败：${String(e?.message || e).slice(0, 200)}`, signIn: "kept", windows: [] };
         }
+      },
+
+      async action(getAuth, _provider, { id } = {}) {
+        if (id === "checkin") {
+          await sleep(500 + Math.floor(Math.random() * 800));
+          const r = await runKukuCheckin(getAuth);
+          return { message: r?.message || "签到操作已完成" };
+        }
+        return { message: `未知操作：${id || ""}` };
       },
 
       async checkin(getAuth) {
@@ -1423,6 +1506,9 @@ export const _internal = {
   runKukuTurn,
   refreshAuthSingleFlight,
   errorResponseFromUpstream,
+  actFailureResult,
+  resolveSessionStoken,
+  postActJson,
   setChromeLauncher(fn) { chromeLauncher = fn || ((opts) => launchChromeWindow(opts)); },
   setCdpCookieReader(fn) { cdpCookieReader = fn || defaultCdpCookieReader; },
   setLocalBrowserReader(fn) { localBrowserReader = fn || readLocalBaiduCookies; },

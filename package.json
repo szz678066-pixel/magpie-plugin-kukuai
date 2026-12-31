@@ -1,6 +1,6 @@
 {
   "name": "magpie-plugin-kukuai",
-  "version": "1.0.4",
+  "version": "1.0.5",
   "description": "Magpie provider plugin for Baidu Kuku AI (库库AI / GenFlow Pro) — clean-room implementation",
   "type": "module",
   "main": "./index.mjs",

@@ -33,7 +33,7 @@ const CLIENT_TYPE = "401";
 const CLIENT_VERSION = "1.6.5.130";
 const CHANNEL = "kuku_pc_genflowpro_v1";
 const PROTOCOL_V = "cd1755270722192e4536f605";
-const ACT_QUERY = "app_id=123971023&clienttype=401&version=1.7.3.107&channel=chunlei";
+const ACT_QUERY = `app_id=${APP_ID}&clienttype=${CLIENT_TYPE}&version=${CLIENT_VERSION}&channel=chunlei`;
 const WEB_QUERY = "clienttype=400&app_id=123971023&web=1&channel=chunlei&version=1.4.4";
 const SIGNIN_TID = "291651792210";
 const UA_DESKTOP = "genflow;1.6.5;PC;PC-Windows;10.0.26200;GenFlowPro";
@@ -687,6 +687,20 @@ function resolveModelRow(modelInput, catalog) {
   return { row: staticDefault, thinkMode: thinkOverride || Number(catalog?.defaultThinkId) || 3 };
 }
 
+// 本地 token 估算（上游未回非零 usage 时兜底，保证客户端上下文计数与自动压缩生效；不虚增宿主计费，配合 magpie_estimated）
+function estTokens(text) {
+  const s = String(text || "");
+  if (!s) return 0;
+  let cjk = 0, other = 0;
+  for (const ch of s) {
+    const cp = ch.codePointAt(0);
+    if (cp >= 0x2e80) cjk++;
+    else other++;
+  }
+  return Math.max(1, Math.ceil(cjk + other / 4));
+}
+function estPromptTokensFromText(text) { return estTokens(text); }
+
 // ────────────────────────── 对话桥接 ──────────────────────────
 
 function numericDeviceId(bduss) {
@@ -768,7 +782,7 @@ async function* iterateSseBody(body) {
 }
 
 /** 执行一次完整库库AI 对话：分配 ID -> sendmsg -> getchatcontent SSE。返回 async iterable delta 流。 */
-async function runKukuTurn(info, { modelRow, thinkMode, text, customInstructions, signal }) {
+async function runKukuTurn(info, { modelRow, thinkMode, text, customInstructions, signal, usageBox = null }) {
   const { stoken } = await resolveSessionStoken(info, { signal });
   const headers = {
     Cookie: `BDUSS=${info.bduss}; STOKEN=${stoken}; gfprotpl=genflowpro`,
@@ -817,7 +831,7 @@ async function runKukuTurn(info, { modelRow, thinkMode, text, customInstructions
     premake_data: {},
     custom_instructions: customInstructions || "",
     memory_sign: false,
-    skill_dig_sign: true,
+    skill_dig_sign: false,
     client_added: JSON.stringify({
       client_session_id: clientSessionId,
       permission_type: 0,
@@ -843,13 +857,10 @@ async function runKukuTurn(info, { modelRow, thinkMode, text, customInstructions
     v: PROTOCOL_V,
     data,
   };
-  const sendRes = await rawRequest(`${BASE_URL}/wenchain/genflowpro/sendmsg?${baseQuery()}`, {
+  // sendmsg 立即发起（不提前 await 完再拉流），与 getchatcontent 拉流并行以省去整整一个 RTT；发流响应开头也有缓冲，不会丢帧
+  const sendPromise = rawRequest(`${BASE_URL}/wenchain/genflowpro/sendmsg?${baseQuery()}`, {
     method: "POST", headers, body: JSON.stringify(envelope), signal, timeoutMs: 30_000,
-  });
-  const { text: sendText, json: sendJson } = await readBodyJson(sendRes);
-  if (!sendRes.ok || !sendJson || Number(sendJson?.status?.code ?? sendJson?.errno ?? 0) !== 0) {
-    throw classifyHttpError(sendRes.status, sendJson, sendText);
-  }
+  }).then(async (r) => ({ r, ...(await readBodyJson(r)) }));
 
   // 3. 读取 getchatcontent SSE 流
   const ssePayload = {
@@ -869,7 +880,7 @@ async function runKukuTurn(info, { modelRow, thinkMode, text, customInstructions
     session_id: sessionId,
     custom_instructions: customInstructions || "",
     memory_sign: false,
-    skill_dig_sign: true,
+    skill_dig_sign: false,
     msg_type: 1,
     reply_id: replyId,
     client_session_id: clientSessionId,
@@ -905,15 +916,26 @@ async function runKukuTurn(info, { modelRow, thinkMode, text, customInstructions
     throw classifyHttpError(streamRes.status, json, t);
   }
 
+  // 校验并行的 sendmsg 结果（若 sendmsg 失败立即取消流并报原始错误，绝不把空流当成功）
+  const sent = await sendPromise.catch((e) => ({ error: e }));
+  if (sent.error || !sent.r?.ok || !sent.json || Number(sent.json?.status?.code ?? sent.json?.errno ?? 0) !== 0) {
+    try { ctrl.abort(); } catch {}
+    if (sent.error) throw sent.error;
+    throw classifyHttpError(sent.r?.status || 502, sent.json, sent.text || "");
+  }
+
   async function* gen() {
     let finished = false;
     let commercialMsg = "";
     let usage = null;
     let finishReason = "stop";
+    let outChars = 0;
+    const estIn = estPromptTokensFromText(text + "\n" + String(customInstructions || ""));
     try {
       for await (const frame of iterateSseBody(streamRes.body)) {
         const type = frame.data?.type;
         const frameReply = frame.data?.data?.reply_id;
+        if (replyId && frameReply && String(frameReply) !== String(replyId)) continue;
         if (frame.done || frame.event === "done" || ((type === "TURN_DONE" || type === "FINISH") && (frameReply == null || String(frameReply) === replyId))) {
           finished = true;
           break;
@@ -932,10 +954,14 @@ async function runKukuTurn(info, { modelRow, thinkMode, text, customInstructions
           }
           continue;
         }
-        if (delta.usage) usage = delta.usage;
+        if (delta.usage) {
+          if (Number(delta.usage.prompt_tokens || 0) > 0 || !usage) usage = delta.usage;
+          if (usageBox) usageBox.usage = usage;
+        }
         if (delta.finish_reason) finishReason = delta.finish_reason;
         if (delta.content || delta.reasoning_content || delta.modelCallEnd) {
           if (delta.modelCallEnd) continue;
+          outChars += (delta.content || "").length + (delta.reasoning_content || "").length;
           yield { content: delta.content || "", reasoning_content: delta.reasoning_content || "" };
         }
       }
@@ -945,7 +971,9 @@ async function runKukuTurn(info, { modelRow, thinkMode, text, customInstructions
       if (!finished) {
         throw Object.assign(new Error("库库AI 对话流提前中断，未收到完成事件"), { status: 502 });
       }
-      return { usage, finishReason };
+      const finalUsage = normalizeKukuUsage(usage, estIn, Math.max(1, Math.ceil(outChars / 3)));
+      if (usageBox) { usageBox.usage = finalUsage; usageBox.finishReason = finishReason; }
+      return { usage: finalUsage, finishReason };
     } finally {
       clearTimeout(timer);
       signal?.removeEventListener?.("abort", onOuterAbort);
@@ -953,6 +981,17 @@ async function runKukuTurn(info, { modelRow, thinkMode, text, customInstructions
     }
   }
   return gen();
+}
+
+function normalizeKukuUsage(raw, estIn, estOut) {
+  const u = raw && typeof raw === "object" ? raw : {};
+  let pt = Number(u.prompt_tokens ?? u.input_tokens ?? 0) || 0;
+  let ct = Number(u.completion_tokens ?? u.output_tokens ?? 0) || 0;
+  // 若上游只给了 input_tokens/output_tokens 或全 0，用估算兜底，绝不让客户端拿到 0 上下文
+  if (pt <= 0) pt = Math.max(1, estIn || 1);
+  if (ct <= 0) ct = Math.max(1, estOut || 1);
+  const details = u.prompt_tokens_details && typeof u.prompt_tokens_details === "object" ? u.prompt_tokens_details : {};
+  return { prompt_tokens: pt, completion_tokens: ct, total_tokens: pt + ct, prompt_tokens_details: { cached_tokens: Number(details.cached_tokens || 0) || 0 } };
 }
 
 function openaiChunk(id, model, delta, finishReason = null, usage = undefined) {
@@ -967,9 +1006,10 @@ function openaiChunk(id, model, delta, finishReason = null, usage = undefined) {
   return obj;
 }
 
-function openaiSseResponse(model, chunkIter, toolOpts = null) {
+function openaiSseResponse(model, chunkIter, toolOpts = null, usageHint = null) {
   const allowTools = Boolean(toolOpts?.allowTools);
   const parser = allowTools ? createToolStreamParser(toolOpts.toolNames) : null;
+  const estIn = Number(usageHint?.estIn || 1) || 1;
   const enc = new TextEncoder();
   const id = `chatcmpl-kuku-${crypto.randomUUID().replace(/-/g, "").slice(0, 20)}`;
   const stream = new ReadableStream({
@@ -987,17 +1027,21 @@ function openaiSseResponse(model, chunkIter, toolOpts = null) {
           }
         }
       };
+      let outCharTotal = 0;
       try {
-        send(openaiChunk(id, model, { role: "assistant", content: "" }));
+        send(openaiChunk(id, model, { role: "assistant", content: "" }, null, { prompt_tokens: estIn, completion_tokens: 0, total_tokens: estIn }));
         for await (const piece of chunkIter) {
-          if (piece.reasoning_content) send(openaiChunk(id, model, { reasoning_content: piece.reasoning_content }));
+          if (piece.reasoning_content) { outCharTotal += piece.reasoning_content.length; send(openaiChunk(id, model, { reasoning_content: piece.reasoning_content })); }
           if (piece.content) {
+            outCharTotal += piece.content.length;
             if (parser) emitEvents(parser.push(piece.content));
             else send(openaiChunk(id, model, { content: piece.content }));
           }
         }
         if (parser) emitEvents(parser.end());
-        send(openaiChunk(id, model, {}, sawTool ? "tool_calls" : "stop"));
+        const u = normalizeKukuUsage(usageHint?.box?.usage, estIn, Math.ceil(outCharTotal / 3));
+        send(openaiChunk(id, model, {}, sawTool ? "tool_calls" : "stop", u));
+        send({ id, object: "chat.completion.chunk", created: Math.floor(Date.now() / 1000), model, choices: [], usage: u });
         controller.enqueue(enc.encode("data: [DONE]\n\n"));
         controller.close();
       } catch (e) {
@@ -1035,7 +1079,7 @@ function openaiCompletionJson(model, text, reasoning, usage, toolOpts = null) {
     created: Math.floor(Date.now() / 1000),
     model,
     choices: [{ index: 0, message, finish_reason: finish }],
-    usage: usage || { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+    usage: normalizeKukuUsage(usage, toolOpts?.estIn || 1, estTokens(content || reasoning || "ok")),
   };
 }
 
@@ -1052,6 +1096,7 @@ function errorResponseFromUpstream(status, message, authInvalid = false) {
     headers: {
       "Content-Type": "application/json; charset=utf-8",
       "X-Magpie-Sign-In": st === 401 ? "expired" : "kept",
+      ...(st === 429 ? { "Retry-After": "20" } : {}),
     },
   });
 }
@@ -1735,8 +1780,10 @@ export async function KukuAiPlugin(_input, _options) {
             const wantsStream = chat.stream !== false;
 
             try {
-              const iter = await runKukuTurn(info, { modelRow, thinkMode, text, customInstructions, signal: init.signal });
-              if (wantsStream) return openaiSseResponse(modelOut, iter, toolOpts);
+              const usageBox = {};
+              const estIn = estTokens(text + "\n" + String(customInstructions || ""));
+              const iter = await runKukuTurn(info, { modelRow, thinkMode, text, customInstructions, signal: init.signal, usageBox });
+              if (wantsStream) return openaiSseResponse(modelOut, iter, toolOpts, { box: usageBox, estIn });
               let outText = "";
               let reasoning = "";
               for await (const piece of iter) {
@@ -1746,7 +1793,7 @@ export async function KukuAiPlugin(_input, _options) {
               if (!outText.trim() && !reasoning.trim()) {
                 return errorResponseFromUpstream(502, "库库AI 返回了空回复");
               }
-              return new Response(JSON.stringify(openaiCompletionJson(modelOut, outText, reasoning, undefined, toolOpts)), {
+              return new Response(JSON.stringify(openaiCompletionJson(modelOut, outText, reasoning, usageBox.usage, { ...toolOpts, estIn })), {
                 status: 200, headers: { "Content-Type": "application/json; charset=utf-8" },
               });
             } catch (e) {

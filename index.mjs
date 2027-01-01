@@ -42,13 +42,13 @@ const ENGINE_SIGN_KEY = String.fromCharCode(51,52,56,54,56,98,51,49,54,100,101,5
 
 // 未登录时展示的静态兜底目录（真机 model/list 免登录取数成功后会动态覆盖）
 const FALLBACK_MODELS = {
-  auto: { id: "auto", name: "均衡（auto）", limit: { context: 1048576, output: 131072 } },
-  fast: { id: "fast", name: "极速（fast）", limit: { context: 1048576, output: 131072 } },
-  extreme: { id: "extreme", name: "极致（extreme）", limit: { context: 1048576, output: 131072 } },
-  "gateway-deepseek-v4.1-flash-tencent": { id: "gateway-deepseek-v4.1-flash-tencent", name: "DeepSeek-V4.1-Flash", limit: { context: 1048576, output: 131072 } },
-  "gateway-deepseek-v4-pro-tencent": { id: "gateway-deepseek-v4-pro-tencent", name: "DeepSeek-V4-Pro", limit: { context: 1048576, output: 131072 } },
-  "gateway-kimi-k3.2-flash": { id: "gateway-kimi-k3.2-flash", name: "Kimi-K3.2-Flash", limit: { context: 1048576, output: 131072 } },
-  "gateway-glm-5.3-flash": { id: "gateway-glm-5.3-flash", name: "GLM-5.3-Flash", limit: { context: 1048576, output: 131072 } },
+  auto: { id: "auto", name: "均衡（auto）", limit: { context: 128000, output: 8192 } },
+  fast: { id: "fast", name: "极速（fast）", limit: { context: 128000, output: 8192 } },
+  extreme: { id: "extreme", name: "极致（extreme）", limit: { context: 128000, output: 8192 } },
+  "gateway-deepseek-v4.1-flash-tencent": { id: "gateway-deepseek-v4.1-flash-tencent", name: "DeepSeek-V4.1-Flash", limit: { context: 128000, output: 8192 } },
+  "gateway-deepseek-v4-pro-tencent": { id: "gateway-deepseek-v4-pro-tencent", name: "DeepSeek-V4-Pro", limit: { context: 128000, output: 8192 } },
+  "gateway-kimi-k3.2-flash": { id: "gateway-kimi-k3.2-flash", name: "Kimi-K3.2-Flash", limit: { context: 128000, output: 8192 } },
+  "gateway-glm-5.3-flash": { id: "gateway-glm-5.3-flash", name: "GLM-5.3-Flash", limit: { context: 128000, output: 8192 } },
 };
 
 let chromeLauncher = (opts) => launchChromeWindow(opts);
@@ -660,7 +660,7 @@ function rowToModelEntry(m, prev = {}) {
     rate: rate > 0 ? rate : 0,
     reasoning: true,
     tool_call: true,
-    limit: { context: Number(m.context_window || m.contextWindow || m.max_context_tokens) || Number(prev?.limit?.context) || 1048576, output: Number(m.max_output_tokens || m.maxTokens) || Number(prev?.limit?.output) || 131072 },
+    limit: { context: Number(prev?.limit?.context || 131072), output: Number(prev?.limit?.output || 16384) },
     capabilities: {
       temperature: true,
       toolcall: true,

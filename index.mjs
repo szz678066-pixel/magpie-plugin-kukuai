@@ -630,21 +630,40 @@ async function fetchModelCatalog(info, signal, force = false) {
   return modelCache;
 }
 
+function parseRatioNum(v) {
+  if (v == null) return 0;
+  const m = String(v).match(/([0-9]+(?:\.[0-9]+)?)/);
+  return m ? Number(m[1]) : 0;
+}
+
+for (const [fid, fobj] of Object.entries(FALLBACK_MODELS)) {
+  if (fobj && typeof fobj === "object") {
+    const r = fid === "fast" ? 0.15 : fid === "auto" ? 0.35 : fid === "extreme" ? 0.8 : 1;
+    FALLBACK_MODELS[fid] = { ...fobj, rate: r, tool_call: true };
+  }
+}
+
 function rowToModelEntry(m, prev = {}) {
   const id = String(m.model_name || "").trim();
   if (!id) return null;
   const display = String(m.display_name || id).trim();
-  const ratio = m.cost_ratio ? ` · ${m.cost_ratio}积分` : "";
-  const vip = Number(m.vip_type) > 0 ? " · 会员" : "";
+  const rate = parseRatioNum(m.cost_ratio);
+  const vip = Number(m.vip_type) > 0;
+  // 干净显示名：优先官方 display_name（避免把 gateway-xxx 长原始 ID 拼两遍），会员后缀简短保留；
+  // 倍率交给 Magpie 原生 rate 徽章显示（0.15× 等），不再往名字里塞「0.15x积分」文字。
+  let cleanName = display;
+  if (vip && !/会员|VIP/i.test(cleanName)) cleanName = `${cleanName}·会员`;
   return {
     ...prev,
     id,
-    name: `${display}（${id}${ratio}${vip}）`,
+    name: cleanName,
+    rate: rate > 0 ? rate : 0,
     reasoning: true,
+    tool_call: true,
     limit: { context: Number(prev?.limit?.context || 131072), output: Number(prev?.limit?.output || 16384) },
     capabilities: {
       temperature: true,
-      toolcall: false,
+      toolcall: true,
       attachment: false,
       input: { text: true, image: false },
       output: { text: true },

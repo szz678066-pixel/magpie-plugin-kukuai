@@ -1501,6 +1501,79 @@ async function refreshAuthSingleFlight(auth) {
   return task;
 }
 
+// 打开带该账号登录态的库库AI 独立 Chrome 窗口（签到遇到需要人工确认的活动时一键弹窗）
+async function cdpCallV1(wsUrl, calls, timeoutMs = 15000) {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(wsUrl);
+    let closed = false;
+    const finish = (ok, msg) => {
+      if (closed) return;
+      closed = true;
+      try { ws.close() } catch {}
+      if (ok) resolve(); else reject(new Error(msg || "CDP 调用失败"));
+    };
+    const timer = setTimeout(() => finish(false, "CDP 调用超时"), timeoutMs);
+    let idx = 0;
+    const sendNext = () => {
+      if (idx >= calls.length) { clearTimeout(timer); return finish(true); }
+      const [method, params] = calls[idx++];
+      const id = idx;
+      const onMessage = (ev) => {
+        try {
+          const m = JSON.parse(String(ev.data));
+          if (m.id !== id) return;
+          try { ws.removeEventListener("message", onMessage) } catch {}
+          if (m.error) finish(false, String(m.error?.message || m.error)); else sendNext();
+        } catch {}
+      };
+      try { ws.addEventListener("message", onMessage) } catch {}
+      try { ws.send(JSON.stringify({ id, method, params })) } catch (e) { finish(false, String(e?.message || e)) }
+    };
+    ws.onopen = () => sendNext();
+    ws.onerror = () => finish(false, "CDP websocket error");
+  });
+}
+
+async function openKukuaiBrowserV1(a) {
+  const id = String(a?.accountId || a?.uid || a?.access || "kuku").slice(0, 40);
+  const dir = path.join(dataDir(), "browser", "kukuai", id);
+  try { fs.mkdirSync(dir, { recursive: true }) } catch {}
+  const info = authInfoFromAuth(a);
+  const cookieStr = String(info?.cookie || "");
+  if (!cookieStr.includes("BDUSS=")) return { message: "该账号没有可用的登录 Cookie，无法打开登录态窗口", signIn: "kept" };
+  const pairs = [
+    ["BDUSS", String(info?.bduss || "")],
+    ...(info?.webStoken ? [["STOKEN", String(info.webStoken)]] : []),
+    ...(info?.ptoken ? [["PTOKEN", String(info.ptoken)]] : []),
+    ["gfprotpl", "genflowpro"],
+  ].filter((x) => x[1]);
+  try {
+    const win = await chromeLauncher({ startUrl: "about:blank", namespace: "kukuai", profileDir: dir, keepProfile: true });
+    if (!win?.port) return { message: "未能启动库库AI 独立 Chrome 窗口", signIn: "kept" };
+    const base = `http://127.0.0.1:${win.port}`;
+    let targets = null;
+    for (let i = 0; i < 20; i++) {
+      try { const r = await fetch(`${base}/json/list`, { signal: AbortSignal.timeout(1200) }); targets = await r.json(); if (Array.isArray(targets) && targets.length) break; } catch {}
+      await sleep(400);
+    }
+    const pageT = (targets || []).find((t) => t.type === "page" && t.webSocketDebuggerUrl) || (targets || [])[0];
+    if (pageT?.webSocketDebuggerUrl) {
+      const calls = [["Network.enable", {}], ["Page.enable", {}]];
+      for (const [name, value] of pairs) {
+        for (const domain of [".baidu.com", "kuku.baidu.com"]) {
+          calls.push(["Network.setCookie", { name: String(name), value: String(value), domain, path: "/", secure: true, httpOnly: false, sameSite: "Lax" }]);
+        }
+      }
+      calls.push(["Page.navigate", { url: `${BASE_URL}/genflowpro` }]);
+      await cdpCallV1(pageT.webSocketDebuggerUrl, calls, 15000);
+    }
+    return { message: `已打开带该账号登录态的库库AI 独立 Chrome 窗口（${BASE_URL}/genflowpro），请在窗口内完成活动确认/签到`, signIn: "kept" };
+  } catch (e) {
+    return { message: "打开库库AI 登录态窗口失败：" + String(e?.message || e), signIn: "kept" };
+  }
+}
+
+
 export async function KukuAiPlugin(_input, _options) {
   return {
     async config(cfg) {
@@ -1843,7 +1916,7 @@ export async function KukuAiPlugin(_input, _options) {
             balance: balanceText,
             user: (typeof auth?.accountId === "string" && auth.accountId.trim()) ? auth.accountId.replace(/(\d{3})\d{4}(\d{4})/, "$1****$2") : "库库用户",
             windows,
-            actions: [{ id: "checkin", label: "立即签到" }],
+            actions: [{ id: "checkin", label: "立即签到" }, { id: "open_browser", label: "打开该账号浏览器" }],
           };
         } catch (e) {
           if (e?.authInvalid || e?.status === 401) return { error: "库库AI 登录态已失效（401），请重新登录", signIn: "expired", windows: [] };
@@ -1855,7 +1928,20 @@ export async function KukuAiPlugin(_input, _options) {
         if (id === "checkin") {
           await sleep(500 + Math.floor(Math.random() * 800));
           const r = await runKukuCheckin(getAuth);
+          // 遇到需要人工确认的活动（errno 8001）或人机验证：直接把带该账号登录态的库库AI 窗口弹出来
+          if (r?.outcome === "action_required" || r?.outcome === "captcha") {
+            const a = await getAuth().catch(() => null);
+            if (a?.refresh || a?.access) {
+              openKukuaiBrowserV1(a).catch(() => null);
+              return { message: String(r?.message || "") + "（已同步弹出带该账号登录态的库库AI 独立 Chrome 窗口，请在窗口内完成）" };
+            }
+          }
           return { message: r?.message || "签到操作已完成" };
+        }
+        if (id === "open_browser") {
+          const a = await getAuth().catch(() => null);
+          if (!(a?.refresh || a?.access)) return { message: "该账号没有登录态", signIn: "expired" };
+          return openKukuaiBrowserV1(a);
         }
         return { message: `未知操作：${id || ""}` };
       },
@@ -1900,6 +1986,7 @@ export const _internal = {
   actFailureResult,
   resolveSessionStoken,
   postActJson,
+  openKukuaiBrowserV1,
   setChromeLauncher(fn) { chromeLauncher = fn || ((opts) => launchChromeWindow(opts)); },
   setCdpCookieReader(fn) { cdpCookieReader = fn || defaultCdpCookieReader; },
   setLocalBrowserReader(fn) { localBrowserReader = fn || readLocalBaiduCookies; },
